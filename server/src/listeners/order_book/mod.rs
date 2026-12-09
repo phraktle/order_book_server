@@ -398,7 +398,21 @@ pub(crate) struct OrderBookListener {
     // this is what lets a brand-new subscriber be served within one block even on
     // an otherwise-quiet coin.
     last_active_l2_params: HashSet<L2SnapshotParams>,
+    /// When the pending caches were last aged and the level slabs compacted
+    /// (see `STALE_CLEANUP_INTERVAL`).
+    last_stale_cleanup: Instant,
 }
+
+/// Spacing of the pending-cache aging + slab compaction pass. The pass walks
+/// EVERY price level of every coin (~10 ms on a mainnet perps book, under the
+/// listener lock). It used to run every 1000 applied lines, i.e. its cost
+/// grew with the line rate: 57 passes/s = 0.6 core (28 % of the server's CPU)
+/// at 57k lines/s, and at ~90k lines/s (the 14:30 UTC floods of 2026-12-07
+/// and 2026-12-09) the passes alone took the whole consumer, so the statuses
+/// stream could no longer be kept up with. What the pass bounds (60 s aging,
+/// size backstops, slab slack) moves on a seconds scale: once a second is
+/// plenty, and costs ~1 % of a core at any line rate.
+const STALE_CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 
 impl OrderBookListener {
     pub(crate) fn new(
@@ -433,6 +447,7 @@ impl OrderBookListener {
             active_l2_params,
             active_subs: ActiveSubs::default(),
             last_active_l2_params: HashSet::new(),
+            last_stale_cleanup: Instant::now(),
         }
     }
 
@@ -1213,10 +1228,15 @@ impl OrderBookListener {
                 ORDERBOOK_ORDERS_TOTAL.set(state.order_count() as i64);
                 ORDERBOOK_COINS_COUNT.set(state.coin_count() as i64);
                 ORDERBOOK_UNTRIGGERED_TOTAL.set(state.untriggered_count() as i64);
-
-                // Cleanup stale pending entries to prevent unbounded memory growth.
-                // A force-clear may evict genuinely in-flight order halves, so it
-                // counts as data loss and the book must re-sync.
+            }
+        }
+        // Cleanup stale pending entries to prevent unbounded memory growth, on
+        // a wall-clock cadence (see STALE_CLEANUP_INTERVAL): the pass walks the
+        // whole book. A force-clear may evict genuinely in-flight order halves,
+        // so it counts as data loss and the book must re-sync.
+        if process_start.duration_since(self.last_stale_cleanup) >= STALE_CLEANUP_INTERVAL {
+            self.last_stale_cleanup = process_start;
+            if let Some(state) = &mut self.order_book_state {
                 if state.cleanup_stale_pending() {
                     desync_reason = Some("pending_cache_cleared");
                 }
@@ -2801,6 +2821,32 @@ mod tests {
                 "an entirely-filtered batch must not produce an empty broadcast"
             );
         }
+    }
+
+    #[test]
+    fn test_stale_cleanup_runs_on_a_time_cadence_not_per_line_count() {
+        // The aging + compaction pass walks every price level of the book: it
+        // must not scale with the line rate (it ran every 1000 lines and took
+        // the whole consumer in a statuses flood). A resting-order status
+        // without its diff is the probe: the pass evicts it once aged.
+        let (mut listener, _rx) = ready_listener();
+        listener.apply_event_batch(7, EventBatch::Orders(make_status_batch("BTC", 1, 7)), EventSource::OrderStatuses);
+        let pending = |l: &OrderBookListener| l.order_book_state.as_ref().unwrap().pending_order_statuses_count();
+        assert_eq!(pending(&listener), 1);
+        listener.order_book_state.as_mut().unwrap().age_pending_entries(Duration::from_secs(61));
+
+        // Thousands of lines right after a pass: no further pass.
+        listener.last_stale_cleanup = Instant::now();
+        for i in 0..2500 {
+            listener.apply_event_batch(8, EventBatch::Fills(make_fills_batch(&["BTC"], 8 + i)), EventSource::Fills);
+        }
+        assert_eq!(pending(&listener), 1, "no pass inside the interval, whatever the line count");
+
+        // One line after the interval has elapsed: the pass runs.
+        listener.last_stale_cleanup = Instant::now().checked_sub(STALE_CLEANUP_INTERVAL).unwrap();
+        listener.apply_event_batch(9, EventBatch::Fills(make_fills_batch(&["BTC"], 9)), EventSource::Fills);
+        assert_eq!(pending(&listener), 0, "the aged orphan status is evicted by the timed pass");
+        assert!(!listener.needs_resync(), "aging is not data loss");
     }
 
     #[test]
