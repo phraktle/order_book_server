@@ -216,16 +216,9 @@ impl<O: InnerOrder> OrderBook<O> {
         compacted
     }
 
-    /// Returns (total live nodes, total slab capacity) summed across every level.
-    /// Useful for tracking fragmentation in Prometheus.
-    pub(crate) fn slab_stats(&self) -> (usize, usize) {
-        let mut live = 0usize;
-        let mut cap = 0usize;
-        for level in self.bids.values().chain(self.asks.values()) {
-            live += level.slab_len();
-            cap += level.slab_capacity();
-        }
-        (live, cap)
+    /// Number of price levels, both sides.
+    pub(crate) fn level_count(&self) -> usize {
+        self.bids.len() + self.asks.len()
     }
 
     // we go by the convention that prioritized orders go first in the vector; this makes aggregation step later easier.

@@ -27,6 +27,10 @@ pub(super) struct OrderBookState {
     // Entries carry their insertion time so cleanup can evict by age instead of
     // nuking the whole map (which killed in-flight halves and forced re-syncs).
     pending_order_statuses: rustc_hash::FxHashMap<Oid, (NodeDataOrderStatus, Instant)>,
+    // The same entries in insertion (= time) order, so aging pops what expired
+    // from the front instead of scanning the whole map. An entry whose status
+    // has left the map meanwhile (its diff came) is skipped when it surfaces.
+    pending_status_ages: std::collections::VecDeque<(Instant, Oid)>,
     // Orders resting on the book from their New diff alone, still waiting for
     // their status to attach the L4 metadata (cloid, tif, trigger fields,
     // reduce-only, ...). The book itself never waits: a New diff carries
@@ -107,6 +111,7 @@ impl OrderBookState {
             status_height: height,
             order_book: OrderBooks::from_snapshots(snapshot, ignore_triggers),
             pending_order_statuses: rustc_hash::FxHashMap::default(),
+            pending_status_ages: std::collections::VecDeque::new(),
             awaiting_status: rustc_hash::FxHashMap::default(),
             zeroed_by_update: rustc_hash::FxHashSet::default(),
             insert_before_fallbacks: 0,
@@ -251,8 +256,12 @@ impl OrderBookState {
     ///   attach); only a size backstop applies.
     ///
     /// The size cap is an OOM backstop (fresh map so the bucket capacity is
-    /// released). Also compacts the orderbook slab allocators on the same
-    /// cadence.
+    /// released). Also runs one bounded step of slab compaction.
+    ///
+    /// Runs under the listener lock once per 1000 applied lines, so its cost
+    /// must not depend on the size of the book or of the caches: aging pops
+    /// only what expired, compaction checks at most COMPACT_LEVELS_PER_PASS
+    /// levels (plus the rest of the last book).
     ///
     /// Returns `true` when book data was lost (never, here; kept for the
     /// caller's contract).
@@ -260,16 +269,26 @@ impl OrderBookState {
         const MAX_PENDING_ORDERS: usize = 200_000;
         const MAX_AWAITING: usize = 2_000_000;
         const PENDING_MAX_AGE: Duration = Duration::from_secs(60);
+        const COMPACT_LEVELS_PER_PASS: usize = 4096;
 
-        let before = self.pending_order_statuses.len();
-        self.pending_order_statuses.retain(|_, (_, at)| at.elapsed() < PENDING_MAX_AGE);
-        let aged_statuses = before - self.pending_order_statuses.len();
+        let mut aged_statuses = 0_usize;
+        while self.pending_status_ages.front().is_some_and(|(at, _)| at.elapsed() >= PENDING_MAX_AGE) {
+            let Some((at, oid)) = self.pending_status_ages.pop_front() else { break };
+            // Only if this is still the entry that was queued: the status may
+            // have left the map (its diff came), or been stored again later
+            // (then its newer queue entry decides).
+            if self.pending_order_statuses.get(&oid).is_some_and(|(_, stored_at)| *stored_at == at) {
+                self.pending_order_statuses.remove(&oid);
+                aged_statuses += 1;
+            }
+        }
         if aged_statuses > 0 {
             log::info!("Evicted {aged_statuses} aged pending_order_statuses entries (no matching BookDiff)");
         }
         if self.pending_order_statuses.len() > MAX_PENDING_ORDERS {
             log::warn!("Clearing pending_order_statuses cache: {} entries", self.pending_order_statuses.len());
             self.pending_order_statuses = rustc_hash::FxHashMap::default();
+            self.pending_status_ages = std::collections::VecDeque::new();
         }
         // awaiting_status is bounded by the resting orders (entries leave on
         // Remove / Update to 0, or when their status attaches): never aged out,
@@ -279,10 +298,9 @@ impl OrderBookState {
             self.awaiting_status = rustc_hash::FxHashMap::default();
         }
 
-        let compacted = self.order_book.compact_all();
+        let compacted = self.order_book.compact_some(COMPACT_LEVELS_PER_PASS);
         if compacted > 0 {
-            let (live, cap) = self.order_book.slab_stats();
-            log::info!("Compacted {compacted} price-level slabs (live={live}, capacity={cap})");
+            log::info!("Compacted {compacted} price-level slabs");
         }
         false
     }
@@ -381,7 +399,9 @@ impl OrderBookState {
             } else {
                 // Diff not here yet (or the order never rests): keep the metadata
                 // for the diff to pick up; orphans age out.
-                self.pending_order_statuses.insert(oid, (order_status, Instant::now()));
+                let now = Instant::now();
+                self.pending_status_ages.push_back((now, oid.clone()));
+                self.pending_order_statuses.insert(oid, (order_status, now));
             }
         }
         Ok(HashSet::new())
@@ -398,6 +418,9 @@ impl OrderBookState {
     pub(crate) fn age_pending_entries(&mut self, by: Duration) {
         let backdated = Instant::now().checked_sub(by).unwrap_or_else(Instant::now);
         for (_, at) in self.pending_order_statuses.values_mut() {
+            *at = backdated;
+        }
+        for (at, _) in &mut self.pending_status_ages {
             *at = backdated;
         }
         for (_, at) in self.awaiting_status.values_mut() {
@@ -1104,6 +1127,29 @@ mod tests {
         // never aged: a status lagging minutes must still attach
         assert_eq!(state.awaiting_status_count(), 100);
         assert_eq!(state.order_count(), 100);
+    }
+
+    #[test]
+    fn test_cleanup_ages_only_the_entry_that_was_queued() {
+        // The age queue can hold entries whose status already left the map, or
+        // was stored again later: neither may evict the newer status.
+        let mut state = empty_state();
+        let status = |oid| make_status_batch(vec![make_order_status("BTC", oid, "open")]);
+        state.apply_order_statuses_hft(status(1)).unwrap();
+        state.apply_order_statuses_hft(status(2)).unwrap();
+        state.age_pending_entries(std::time::Duration::from_secs(61));
+        // oid 1: consumed by its diff, then a status for it is stored again now.
+        let diff = make_order_diff("BTC", 1, OrderDiff::New { sz: "1.0".to_string(), insert_before: None });
+        state.apply_order_diffs_hft(make_diff_batch(vec![diff])).unwrap();
+        state.apply_order_diffs_hft(make_diff_batch(vec![make_order_diff("BTC", 1, OrderDiff::Remove)])).unwrap();
+        state.apply_order_statuses_hft(status(1)).unwrap();
+        state.apply_order_statuses_hft(status(3)).unwrap();
+
+        assert!(!state.cleanup_stale_pending());
+        assert!(!state.pending_order_statuses_has(&Oid::new(2)), "the aged orphan is evicted");
+        assert!(state.pending_order_statuses_has(&Oid::new(1)), "a status stored again later is young");
+        assert!(state.pending_order_statuses_has(&Oid::new(3)));
+        assert_eq!(state.pending_status_ages.len(), 2, "expired queue entries are gone, young ones wait");
     }
 
     #[test]
