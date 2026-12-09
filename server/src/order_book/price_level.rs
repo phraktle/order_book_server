@@ -142,14 +142,6 @@ impl<O: InnerOrder> PriceLevel<O> {
         compacted
     }
 
-    pub(crate) fn slab_len(&self) -> usize {
-        self.orders.slab_len()
-    }
-
-    pub(crate) fn slab_capacity(&self) -> usize {
-        self.orders.slab_capacity()
-    }
-
     /// Debug-only invariant check: the running aggregate must equal the fold
     /// over live orders. Called at the end of every mutator, so every test that
     /// exercises the book doubles as an aggregate-invariant test.

@@ -180,6 +180,7 @@ impl<K: Clone + Eq + Hash, T: Clone> LinkedList<K, T> {
     }
 
     /// Number of live nodes in the slab.
+    #[cfg(test)]
     pub(crate) fn slab_len(&self) -> usize {
         self.slab.len()
     }
@@ -188,6 +189,7 @@ impl<K: Clone + Eq + Hash, T: Clone> LinkedList<K, T> {
     /// `Slab::remove` marks a slot free but never releases the underlying `Vec`,
     /// so after many add/cancel cycles this grows to the high-water mark of
     /// concurrent orders. Compaction is the only way to reclaim it.
+    #[cfg(test)]
     pub(crate) fn slab_capacity(&self) -> usize {
         self.slab.capacity()
     }

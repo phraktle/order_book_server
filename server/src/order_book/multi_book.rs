@@ -32,6 +32,10 @@ impl<O: InnerOrder> Snapshots<O> {
 #[derive(Clone)]
 pub(crate) struct OrderBooks<O> {
     order_books: BTreeMap<Coin, OrderBook<O>>,
+    /// The last coin `compact_some` handled; the next call resumes after it.
+    compact_cursor: Option<Coin>,
+    /// Level count of the largest book reported so far (see `compact_some`).
+    largest_book_logged: usize,
 }
 
 impl<O: InnerOrder> OrderBooks<O> {
@@ -51,6 +55,8 @@ impl<O: InnerOrder> OrderBooks<O> {
                 .into_iter()
                 .map(|(coin, book)| (coin, OrderBook::from_snapshot(book, ignore_triggers)))
                 .collect(),
+            compact_cursor: None,
+            largest_book_logged: 0,
         }
     }
 
@@ -126,29 +132,41 @@ impl<O: InnerOrder> OrderBooks<O> {
             .collect()
     }
 
-    /// Compact slab allocators across every coin's orderbook. Returns the number
-    /// of price-level lists that were actually rebuilt. Cheap when nothing is
-    /// fragmented, so safe to call on a slow maintenance cadence.
+    /// One bounded step of slab compaction: the next coins after the cursor
+    /// (in key order, wrapping around), until about `max_levels` price levels
+    /// have been checked - whole books, so the bound is `max_levels` plus the
+    /// largest single book. Returns the number of price-level lists rebuilt.
+    ///
+    /// Compaction is memory hygiene with no deadline, so it never needs the
+    /// whole book at once: the old all-coins walk under the listener lock
+    /// (~10 ms on mainnet perps, once per 1000 applied lines) took the whole
+    /// consumer at ~90k lines/s. Successive calls cover every book in turn.
     ///
     /// Also evicts any books whose order count dropped to zero — the per-event
     /// path covers single-order eviction, but a stuck book that emptied during
     /// a missed-event window is otherwise pinned forever.
-    pub(crate) fn compact_all(&mut self) -> usize {
-        let compacted: usize = self.order_books.values_mut().map(|book| book.compact()).sum();
+    pub(crate) fn compact_some(&mut self, max_levels: usize) -> usize {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = self.compact_cursor.take().map_or(Unbounded, Excluded);
+        let (mut checked, mut compacted) = (0_usize, 0_usize);
+        for (coin, book) in self.order_books.range_mut((start, Unbounded)) {
+            let levels = book.level_count();
+            // The largest book bounds a step: say so whenever that bound has
+            // at least doubled (a handful of lines over a process lifetime).
+            if levels >= 2 * self.largest_book_logged.max(64) {
+                self.largest_book_logged = levels;
+                log::warn!("largest book so far: {coin:?} with {levels} price levels (the bound of one compaction step)");
+            }
+            checked += levels;
+            compacted += book.compact();
+            if checked >= max_levels {
+                self.compact_cursor = Some(coin.clone());
+                break;
+            }
+        }
+        // (cursor left at None: the end was reached, the next call starts over)
         self.order_books.retain(|_, book| book.order_count() > 0);
         compacted
-    }
-
-    /// Returns (total live nodes, total slab capacity) summed across all coins.
-    pub(crate) fn slab_stats(&self) -> (usize, usize) {
-        let mut live = 0usize;
-        let mut cap = 0usize;
-        for book in self.order_books.values() {
-            let (l, c) = book.slab_stats();
-            live += l;
-            cap += c;
-        }
-        (live, cap)
     }
 }
 
@@ -649,7 +667,44 @@ mod tests {
     }
 
     #[test]
-    fn test_compact_all_evicts_empty_books() {
+    fn test_compact_some_covers_every_book_in_bounded_steps() {
+        let mut books: OrderBooks<InnerL4Order> = OrderBooks::from_snapshots(Snapshots::new(HashMap::new()), true);
+        // Five coins, each with one churned level: 400 orders in, 399 out
+        // leaves a slab with far more capacity than live nodes.
+        let coins = ["AAA", "BBB", "CCC", "DDD", "EEE"];
+        let mut oid = 0;
+        for coin in coins {
+            for _ in 0..400 {
+                oid += 1;
+                books.add_order(make_order(oid, coin, Side::Bid, "1", "100"));
+            }
+            for o in oid - 398..=oid {
+                books.cancel_order(Oid::new(o), Coin::new(coin));
+            }
+        }
+        // A budget of one level = one book per step (whole books): each step
+        // rebuilds exactly the next coin's level, and the sixth wraps around
+        // to find nothing left to do.
+        let steps: Vec<usize> = (0..7).map(|_| books.compact_some(1)).collect();
+        assert_eq!(steps, vec![1, 1, 1, 1, 1, 0, 0]);
+        // A large budget finishes the round from the cursor (left after AAA by
+        // the last step) and the next call starts over: every book, once.
+        for coin in coins {
+            for _ in 0..400 {
+                oid += 1;
+                books.add_order(make_order(oid, coin, Side::Bid, "1", "100"));
+            }
+            for o in oid - 399..oid {
+                books.cancel_order(Oid::new(o), Coin::new(coin));
+            }
+        }
+        assert_eq!(books.compact_some(usize::MAX), 4);
+        assert_eq!(books.compact_some(usize::MAX), 1);
+        assert_eq!(books.as_ref().len(), 5, "live books are kept");
+    }
+
+    #[test]
+    fn test_compact_some_evicts_empty_books() {
         let mut books: OrderBooks<InnerL4Order> = OrderBooks::from_snapshots(Snapshots::new(HashMap::new()), true);
         // Seed two coins, then drain one without triggering per-event eviction
         // (we cancel via OrderBook directly so the MultiBook path doesn't run).
@@ -659,8 +714,8 @@ mod tests {
         assert_eq!(books.as_ref().len(), 2);
         // Cancel order 1 via MultiBook to trigger eviction of the BTC book.
         books.cancel_order(Oid::new(1), Coin::new("BTC"));
-        // ETH still has an order; compact_all should leave it alone.
-        books.compact_all();
+        // ETH still has an order; compact_some should leave it alone.
+        books.compact_some(usize::MAX);
         assert!(books.as_ref().contains_key(&Coin::new("ETH")));
         assert!(!books.as_ref().contains_key(&Coin::new("BTC")));
     }

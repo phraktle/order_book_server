@@ -3,7 +3,6 @@
 
 use crate::types::node_data::EventSource;
 use log::{error, info};
-use notify::{Event, RecursiveMode, Watcher, recommended_watcher};
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -13,7 +12,7 @@ use std::{
         atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Message sent from file watcher threads to the main processor
@@ -115,7 +114,7 @@ const MAX_PARTIAL_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// on-disk backlog can be hundreds of MB; the old read-to-EOF materialized all
 /// of it in memory in one shot (plus a full copy when prepending the partial
 /// tail) at the worst possible moment. One chunk per call keeps resident
-/// memory bounded - the 1ms poll loop (and `on_create`'s drain loop) comes
+/// memory bounded - the tail loop (and `rotate_to`'s drain loop) comes
 /// straight back for the remainder.
 const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -219,7 +218,7 @@ impl FileReader {
 
         let files = self.all_files_newest_first();
         let Some(newest) = files.first().cloned() else {
-            return true; // no files yet; live tracking starts on the first inotify event
+            return true; // no files yet; the tail loop picks up the first one that appears
         };
 
         // Walk newest -> oldest collecting candidate files. A file whose FIRST
@@ -395,11 +394,25 @@ impl FileReader {
         None
     }
 
-    /// Process file modification - read new data and return lines
+    /// The complete lines of the next chunk, for tests that do not care how
+    /// many bytes were consumed.
+    #[cfg(test)]
     fn on_modify(&mut self) -> Vec<String> {
+        self.read_chunk().1
+    }
+
+    /// Read the next chunk (at most READ_CHUNK_BYTES) appended to the tracked
+    /// file. Returns the number of bytes consumed and the complete lines in
+    /// them. 0 bytes = at the end of the file (or nothing tracked / readable):
+    /// the caller's signal to wait, or to move on to a newer file. A chunk can
+    /// consume bytes without yielding a line (an unterminated tail, a line
+    /// longer than the chunk, discarded garbage), so "no lines" is NOT that
+    /// signal.
+    fn read_chunk(&mut self) -> (u64, Vec<String>) {
         static MODIFY_COUNT: AtomicU64 = AtomicU64::new(0);
         let count = MODIFY_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
+        let mut bytes = 0_u64;
         let mut lines = Vec::new();
         if let Some(ref path) = self.current_path {
             // Open once and reuse the handle; a fresh fstat on the cached handle
@@ -415,7 +428,7 @@ impl FileReader {
                             error!("Failed to open {}: {err}", path.display());
                             self.open_error_logged = true;
                         }
-                        return lines;
+                        return (bytes, lines);
                     }
                 }
             }
@@ -448,6 +461,7 @@ impl FileReader {
                                     if bytes_read > 0 {
                                         // Update position
                                         self.file_position += bytes_read as u64;
+                                        bytes = bytes_read as u64;
 
                                         // Prepend any partial line from last read
                                         let mut full_buf = std::mem::take(&mut self.partial_line);
@@ -535,22 +549,59 @@ impl FileReader {
                 self.file = None;
             }
         }
-        lines
+        (bytes, lines)
     }
 
-    /// Switch to a new file (on create event)
-    fn on_create(&mut self, path: &PathBuf) -> Vec<String> {
-        // Drain the old file until it goes quiet: a single read raced the
-        // node's final appends (anything written between the read and the
-        // switch was silently lost). Each pass observes the size at read time,
-        // so the loop ends only after a read that saw no new data.
-        let mut old_lines = self.on_modify();
+    /// Move on to a newer file: drain the tracked one to its end, then track
+    /// `path` from its start. The node finishes a file before it creates the
+    /// next, so once the newer file exists a read that consumes nothing is the
+    /// old file's true end; the drain goes by BYTES consumed, since a chunk
+    /// may hold no complete line with more data behind it.
+    ///
+    /// The tail goes to `emit` one bounded chunk at a time, and `emit` parks
+    /// on the bounded line channel: a reader that is GBs behind at the top of
+    /// the hour stays bounded in memory. Returns false if `emit` reported a
+    /// closed channel.
+    ///
+    /// A read that consumes nothing is also what an open/read error looks
+    /// like, so the end is confirmed against the file's size: with bytes
+    /// still unread the read is retried, and if it keeps failing the lost
+    /// tail is flagged as a desync (the book re-syncs) instead of being
+    /// dropped silently. The same goes for an unterminated last line.
+    fn rotate_to(&mut self, path: &PathBuf, emit: &mut dyn FnMut(Vec<String>) -> bool) -> bool {
+        const MAX_FAILED_READS: u32 = 3;
+        let mut failed_reads = 0;
         loop {
-            let more = self.on_modify();
-            if more.is_empty() {
+            let (bytes, lines) = self.read_chunk();
+            if !lines.is_empty() && !emit(lines) {
+                return false;
+            }
+            if bytes > 0 {
+                failed_reads = 0;
+                continue;
+            }
+            let unread = self.unread_bytes();
+            if unread == 0 {
+                break; // the true end of the old file
+            }
+            failed_reads += 1;
+            if failed_reads >= MAX_FAILED_READS {
+                error!(
+                    "{unread} bytes of {:?} could not be read before switching to {}; flagging desync",
+                    self.current_path,
+                    path.display()
+                );
+                self.desynced = true;
                 break;
             }
-            old_lines.extend(more);
+        }
+        if !self.partial_line.is_empty() {
+            error!(
+                "{:?} ends in an unterminated line ({} bytes); flagging desync",
+                self.current_path,
+                self.partial_line.len()
+            );
+            self.desynced = true;
         }
 
         // Start tracking new file from beginning
@@ -559,11 +610,20 @@ impl FileReader {
         self.file_position = 0;
         self.partial_line.clear();
         self.open_error_logged = false;
-
-        old_lines
+        true
     }
 
-    /// Track an existing file (first event we see for it)
+    /// Bytes of the tracked file beyond the read position (0 when nothing is
+    /// tracked or the file is gone).
+    fn unread_bytes(&self) -> u64 {
+        self.current_path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |meta| meta.len().saturating_sub(self.file_position))
+    }
+
+    /// Track an existing file from its current end (its content so far is
+    /// covered by the snapshot)
     fn start_tracking(&mut self, path: &PathBuf) {
         // Get current file size to start from end
         if let Ok(metadata) = std::fs::metadata(path) {
@@ -578,8 +638,55 @@ impl FileReader {
     }
 }
 
-/// Spawn a file watcher thread for a single event source
-/// Uses polling with inotify hints for streaming files
+/// How long a watcher sleeps at the end of its file before it looks again.
+/// This is the stream's worst-case added latency (half of it on average);
+/// see the measurement in the commit message for the CPU side.
+const TAIL_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+/// How often a watcher at the end of its file looks for a newer one (the
+/// hourly / daily rotation): a directory listing, so not on every poll. It
+/// bounds how late the first lines of a new hour are picked up.
+const ROTATION_CHECK_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Send a batch of lines read by `source`'s watcher into its bounded channel
+/// (parks while the consumer is behind: the file is the queue). Returns false
+/// when the channel is closed.
+fn send_lines(
+    source: EventSource,
+    tx: &tokio::sync::mpsc::Sender<FileEvent>,
+    last_event: &AtomicU64,
+    lines: Vec<String>,
+) -> bool {
+    for line in lines {
+        let event = match source {
+            EventSource::OrderStatuses => FileEvent::OrderStatus(line),
+            EventSource::OrderDiffs => FileEvent::OrderDiff(line),
+            EventSource::Fills => FileEvent::Fill(line),
+        };
+        if tx.blocking_send(event).is_err() {
+            return false;
+        }
+        // Update health timestamp
+        last_event.store(now_unix_ms(), AtomicOrdering::Relaxed);
+    }
+    true
+}
+
+/// Spawn the watcher thread of one event source: a plain `tail -F`.
+///
+/// Read the tracked file to its end, one bounded chunk at a time, sending
+/// the lines into the bounded channel; at the end, switch to a newer file if
+/// the node has started one, else sleep TAIL_POLL_INTERVAL and look again.
+/// The only state is the file position, so memory is bounded whatever the
+/// consumer does.
+///
+/// There are deliberately no filesystem notifications. The node write()s
+/// every line separately, i.e. one inotify event per line (35,700/s measured
+/// at 22 MB/s of statuses); the previous loop queued each of them, with its
+/// heap-allocated path, in an unbounded channel and took one per pass. With
+/// the watcher parked on the line channel (a consumer that cannot keep up
+/// with a statuses flood) the queue grew by one event per line written:
+/// +650 MB/min, 22 GB within half an hour (2026-12-07, 2026-12-09).
 pub(super) fn spawn_file_watcher(
     source: EventSource,
     dir: PathBuf,
@@ -593,37 +700,26 @@ pub(super) fn spawn_file_watcher(
         EventSource::OrderDiffs => "OrderDiffs",
     };
 
-    thread::spawn(move || {
+    // Named, so `top -H` shows which stream a busy thread belongs to.
+    let thread_name = match source {
+        EventSource::OrderStatuses => "tail-statuses",
+        EventSource::Fills => "tail-fills",
+        EventSource::OrderDiffs => "tail-diffs",
+    };
+    let builder = thread::Builder::new().name(thread_name.to_string());
+    let spawned = builder.spawn(move || {
         info!("{} watcher thread started for {:?}", source_name, dir);
 
         let mut reader = FileReader::new(dir.clone());
 
-        // Create watcher with callback
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let mut watcher = match recommended_watcher(move |res: Result<Event, _>| {
-            drop(event_tx.send(res));
-        }) {
-            Ok(w) => w,
-            Err(err) => {
-                error!("{} watcher failed to create: {}", source_name, err);
-                return;
-            }
-        };
-
-        if let Err(err) = watcher.watch(&dir, RecursiveMode::Recursive) {
-            error!("{} watcher failed to start: {}", source_name, err);
-            return;
-        }
-
-        // One-shot startup backfill: stream lines already on disk above the
-        // height floor (everything at/below it is covered by the initial
-        // snapshot), wrapped in Backfill* variants so the listener caches them
-        // for snapshot replay without applying them to a live book. Fills are
-        // excluded: they never mutate the book and are not replayed. Runs after
-        // watch() so appends racing the backfill are still notified; ordering
-        // per source is preserved because backfill lines enter the channel
-        // before any live line.
         if backfill_min_height > 0 && !matches!(source, EventSource::Fills) {
+            // One-shot startup backfill: stream lines already on disk above the
+            // height floor (everything at/below it is covered by the initial
+            // snapshot), wrapped in Backfill* variants so the listener caches them
+            // for snapshot replay without applying them to a live book. Ordering
+            // per source is preserved because backfill lines enter the channel
+            // before any live line, and live tracking continues exactly at the
+            // backfill cut.
             let mut sent = 0_usize;
             let channel_open = reader.backfill_and_track(backfill_min_height, &mut |line| {
                 let evt = match source {
@@ -639,150 +735,46 @@ pub(super) fn spawn_file_watcher(
                 return;
             }
             info!("{source_name} backfill complete: {sent} lines above height {backfill_min_height}");
-            if reader.take_desynced() && tx.blocking_send(FileEvent::Desync(source)).is_err() {
-                error!("{source_name} channel closed, exiting");
-                return;
-            }
+        } else if let Some(latest) = reader.find_latest_file() {
+            // No backfill (fills never mutate the book and are not replayed):
+            // live from the current end of the newest file.
+            info!("{} tracking: {:?}", source_name, latest.file_name());
+            reader.start_tracking(&latest);
         }
 
-        // HFT CRITICAL: Use fast polling (1ms) for lowest latency
-        // inotify provides immediate notifications when available, but polling ensures we never wait
-        let poll_interval = Duration::from_millis(1);
-
-        // Main event loop - primarily event-driven with fallback polling
-        let mut poll_count = 0u64;
+        let mut last_rotation_check = Instant::now();
         loop {
-            poll_count += 1;
-
-            // Wait for inotify events (with fallback timeout)
-            match event_rx.recv_timeout(poll_interval) {
-                Ok(Ok(event)) => {
-                    if event.kind.is_create() || event.kind.is_modify() {
-                        let path = &event.paths[0];
-                        // Only an existing regular file may become the tracked
-                        // path. A bare !is_dir() check lets NONEXISTENT paths
-                        // through: notify can emit a create event attributed to
-                        // the wrong parent (observed on every hl-visor child
-                        // restart, 2026-07-04/09/11/12 — the day-directory
-                        // create arrives as <root>/YYYYMMDD instead of
-                        // <root>/hourly/YYYYMMDD), and tracking such a phantom
-                        // path wedges the reader on a file it can never open.
-                        if !path.is_file() {
-                            continue;
-                        }
-
-                        if event.kind.is_create() {
-                            info!("{} new file: {:?}", source_name, path.file_name());
-                            let old_lines = reader.on_create(path);
-                            for line in old_lines {
-                                let evt = match source {
-                                    EventSource::OrderStatuses => FileEvent::OrderStatus(line),
-                                    EventSource::OrderDiffs => FileEvent::OrderDiff(line),
-                                    EventSource::Fills => FileEvent::Fill(line),
-                                };
-                                if tx.blocking_send(evt).is_err() {
-                                    error!("{} channel closed, exiting", source_name);
-                                    return;
-                                }
-                            }
-                        } else if reader.current_path.is_none() {
-                            // First time seeing this file
-                            info!("{} tracking: {:?}", source_name, path.file_name());
-                            reader.start_tracking(path);
-                        }
-
-                        // EVENT-DRIVEN: Read data when inotify fires modify event
-                        let lines = reader.on_modify();
-                        for line in lines {
-                            let event = match source {
-                                EventSource::OrderStatuses => FileEvent::OrderStatus(line),
-                                EventSource::OrderDiffs => FileEvent::OrderDiff(line),
-                                EventSource::Fills => FileEvent::Fill(line),
-                            };
-
-                            if tx.blocking_send(event).is_err() {
-                                error!("{} channel closed, exiting", source_name);
-                                return;
-                            }
-
-                            // Update health timestamp
-                            last_event.store(now_unix_ms(), AtomicOrdering::Relaxed);
-                        }
-                    }
-                }
-                Ok(Err(err)) => {
-                    error!("{} watcher error: {}", source_name, err);
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // Fallback polling - safety net for missed events
-                    // This runs every 500ms instead of every 10ms
-                    let lines = reader.on_modify();
-                    for line in lines {
-                        let event = match source {
-                            EventSource::OrderStatuses => FileEvent::OrderStatus(line),
-                            EventSource::OrderDiffs => FileEvent::OrderDiff(line),
-                            EventSource::Fills => FileEvent::Fill(line),
-                        };
-
-                        if tx.blocking_send(event).is_err() {
-                            error!("{} channel closed, exiting", source_name);
-                            return;
-                        }
-
-                        last_event.store(now_unix_ms(), AtomicOrdering::Relaxed);
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    error!("{} event channel closed, exiting", source_name);
-                    return;
-                }
+            let (bytes, lines) = reader.read_chunk();
+            if !send_lines(source, &tx, &last_event, lines) {
+                error!("{} channel closed, exiting", source_name);
+                return;
             }
-
             // If the reader had to discard buffered data, tell the listener so it
             // can re-sync the book from a fresh snapshot.
             if reader.take_desynced() && tx.blocking_send(FileEvent::Desync(source)).is_err() {
                 error!("{source_name} channel closed, exiting");
                 return;
             }
-
-            // Every 100000 polls, log status
-            if poll_count % 100_000 == 0 {
-                if let Some(ref path) = reader.current_path {
-                    if let Ok(file) = File::open(path) {
-                        if let Ok(metadata) = file.metadata() {
-                            log::debug!(
-                                "{} poll {} - pos {} / size {}",
-                                source_name,
-                                poll_count,
-                                reader.file_position,
-                                metadata.len()
-                            );
-                        }
-                    }
-                }
+            if bytes > 0 {
+                continue; // more may be waiting: straight back for the next chunk
             }
 
-            // Every 10000 polls (~10 seconds), check for newer files (handles day rotation)
-            if poll_count % 10_000 == 0 {
-                if let Some(newer_file) = reader.check_for_newer_file() {
-                    info!("{} detected newer file (day rotation?): {:?}", source_name, newer_file.file_name());
-                    // Switch to the new file
-                    let old_lines = reader.on_create(&newer_file);
-                    for line in old_lines {
-                        let evt = match source {
-                            EventSource::OrderStatuses => FileEvent::OrderStatus(line),
-                            EventSource::OrderDiffs => FileEvent::OrderDiff(line),
-                            EventSource::Fills => FileEvent::Fill(line),
-                        };
-                        if tx.blocking_send(evt).is_err() {
-                            error!("{} channel closed, exiting", source_name);
-                            return;
-                        }
+            // At the end of the tracked file (or nothing tracked yet).
+            if last_rotation_check.elapsed() >= ROTATION_CHECK_INTERVAL {
+                last_rotation_check = Instant::now();
+                if let Some(newer) = reader.check_for_newer_file() {
+                    info!("{} new file: {:?}", source_name, newer.file_name());
+                    if !reader.rotate_to(&newer, &mut |lines| send_lines(source, &tx, &last_event, lines)) {
+                        error!("{} channel closed, exiting", source_name);
+                        return;
                     }
+                    continue;
                 }
             }
+            thread::sleep(TAIL_POLL_INTERVAL);
         }
-    })
+    });
+    spawned.expect("failed to spawn a watcher thread")
 }
 
 /// Number of watcher streams merged (statuses, diffs, fills).
@@ -925,7 +917,9 @@ impl BlockTimesReader {
     /// Height of the newest complete line appended since the last call.
     fn read_new(&mut self) -> Option<u64> {
         let file = self.file.as_mut()?;
-        if file.read_to_end(&mut self.partial).ok()? == 0 {
+        // Bounded like the stream readers: this thread can sit parked on the
+        // diff channel while the file grows.
+        if Read::by_ref(file).take(READ_CHUNK_BYTES).read_to_end(&mut self.partial).ok()? == 0 {
             return None;
         }
         let last_nl = self.partial.iter().rposition(|&c| c == b'\n')?;
@@ -1176,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn test_on_create_reads_old_tail_then_switches() {
+    fn test_rotate_reads_old_tail_then_switches() {
         let dir = test_dir("rotate");
         let old = dir.join("0");
         let new = dir.join("1");
@@ -1186,10 +1180,178 @@ mod tests {
 
         append(&old, "{\"tail\":1}\n");
         append(&new, "{\"first\":2}\n");
-        let old_lines = reader.on_create(&new);
+        let mut old_lines = Vec::new();
+        assert!(reader.rotate_to(&new, &mut |lines| {
+            old_lines.extend(lines);
+            true
+        }));
         assert_eq!(old_lines, vec!["{\"tail\":1}".to_string()], "old file's tail is drained before switching");
         // After the switch the new file is read from position 0.
         assert_eq!(reader.on_modify(), vec!["{\"first\":2}".to_string()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_rotate_drains_a_backlog_in_bounded_chunks() {
+        // A reader far behind at the hourly rotation (statuses backlog during a
+        // flood) must hand the old file's tail over one bounded chunk at a
+        // time - the old on_create collected the whole tail in one Vec.
+        let dir = test_dir("rotate_backlog");
+        let old = dir.join("0");
+        let new = dir.join("1");
+        append(&old, "");
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&old);
+
+        let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1000));
+        let n_lines = 3 * READ_CHUNK_BYTES as usize / line.len();
+        append(&old, &line.repeat(n_lines));
+        append(&new, "{\"first\":2}\n");
+
+        let (mut batches, mut lines_seen, mut largest) = (0_usize, 0_usize, 0_usize);
+        assert!(reader.rotate_to(&new, &mut |lines| {
+            batches += 1;
+            lines_seen += lines.len();
+            largest = largest.max(lines.iter().map(|l| l.len() + 1).sum());
+            true
+        }));
+        assert_eq!(lines_seen, n_lines, "every line of the old file's tail is delivered");
+        assert!(batches >= 3, "the tail arrives in chunks, got {batches} batch(es)");
+        assert!(largest <= READ_CHUNK_BYTES as usize + line.len(), "a batch is at most one chunk (+ a carried partial)");
+        assert_eq!(reader.on_modify(), vec!["{\"first\":2}".to_string()]);
+
+        // A closed channel stops the drain at once and is reported.
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&new);
+        append(&new, "{\"more\":3}\n");
+        assert!(!reader.rotate_to(&old, &mut |_| false));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_rotate_drains_past_a_chunk_without_a_complete_line() {
+        // The drain used to stop at the first chunk that yielded no line - a
+        // line longer than a chunk, or a chunk of discarded garbage - and
+        // abandoned whatever followed it in the old file.
+        let dir = test_dir("rotate_long_line");
+        let old = dir.join("0");
+        let new = dir.join("1");
+        append(&old, "");
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&old);
+
+        let long = "x".repeat(READ_CHUNK_BYTES as usize + 1024);
+        append(&old, &format!("{{\"long\":\"{long}\"}}\n{{\"after\":1}}\n"));
+        append(&new, "{\"first\":2}\n");
+
+        let mut got = Vec::new();
+        assert!(reader.rotate_to(&new, &mut |lines| {
+            got.extend(lines);
+            true
+        }));
+        assert_eq!(got.len(), 2, "the long line and the one after it are both delivered");
+        assert_eq!(got[1], "{\"after\":1}");
+        assert_eq!(reader.on_modify(), vec!["{\"first\":2}".to_string()]);
+        assert!(!reader.take_desynced());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_rotate_flags_an_unreadable_tail_and_an_unterminated_line() {
+        let dir = test_dir("rotate_loss");
+        let (old, new) = (dir.join("0"), dir.join("1"));
+        append(&old, "");
+        append(&new, "{\"first\":2}\n");
+
+        // An unterminated last line in the old file is lost data.
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&old);
+        append(&old, "{\"ok\":1}\n{\"cut\":");
+        let mut got = Vec::new();
+        assert!(reader.rotate_to(&new, &mut |lines| {
+            got.extend(lines);
+            true
+        }));
+        assert_eq!(got, vec!["{\"ok\":1}".to_string()]);
+        assert!(reader.take_desynced(), "an unterminated last line is flagged");
+        assert_eq!(reader.on_modify(), vec!["{\"first\":2}".to_string()]);
+
+        // A tail that cannot be read (here: the tracked path became a
+        // directory, so the open/read fails while its size says "more") must
+        // not pass for the end of the file.
+        let odd = dir.join("2");
+        std::fs::create_dir_all(&odd).unwrap();
+        let mut reader = FileReader::new(dir.clone());
+        reader.current_path = Some(odd);
+        reader.file_position = 0;
+        let mut calls = 0;
+        assert!(reader.rotate_to(&new, &mut |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 0);
+        assert!(reader.take_desynced(), "an unreadable tail is flagged, not dropped silently");
+        assert_eq!(reader.current_path.as_ref(), Some(&new), "and the reader still moves on");
+
+        // A clean rotation flags nothing.
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&old);
+        assert!(reader.rotate_to(&new, &mut |_| true));
+        assert!(!reader.take_desynced());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Receive lines until `n` arrived or 10 s passed.
+    fn recv_lines(rx: &mut tokio::sync::mpsc::Receiver<FileEvent>, n: usize) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::new();
+        while got.len() < n && Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(FileEvent::OrderStatus(l) | FileEvent::OrderDiff(l) | FileEvent::Fill(l)) => got.push(l),
+                Ok(other) => panic!("unexpected event {other:?}"),
+                Err(_) => thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn test_watcher_tails_and_rotates_each_line_exactly_once() {
+        // The whole thread, on real files: live from the end of the newest
+        // file, every appended line once and in order, across a rotation whose
+        // new file already has content when it is noticed, and with a consumer
+        // that is slower than the writer (a 4-slot channel: the watcher parks).
+        let dir = test_dir("tail_loop");
+        let day = dir.join("hourly").join("20260101");
+        std::fs::create_dir_all(&day).unwrap();
+        append(&day.join("0"), "{\"old\":0}\n");
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let last = Arc::new(AtomicU64::new(0));
+        let _handle = spawn_file_watcher(EventSource::Fills, dir.clone(), tx, last.clone(), 0);
+        thread::sleep(Duration::from_millis(100)); // let it start tracking at the end of "0"
+
+        let mut expect = Vec::new();
+        for i in 0..50 {
+            let line = format!("{{\"a\":{i}}}");
+            append(&day.join("0"), &format!("{line}\n"));
+            expect.push(line);
+        }
+        thread::sleep(Duration::from_millis(30)); // mtime ticks are coarse: make "1" strictly newer
+        for i in 0..50 {
+            let line = format!("{{\"b\":{i}}}");
+            append(&day.join("1"), &format!("{line}\n"));
+            expect.push(line);
+        }
+        assert_eq!(recv_lines(&mut rx, expect.len()), expect);
+        assert!(last.load(AtomicOrdering::Relaxed) > 0, "the health timestamp follows the sends");
+
+        // Nothing is re-sent after the rotation, and the new file keeps flowing.
+        append(&day.join("1"), "{\"c\":0}\n");
+        assert_eq!(recv_lines(&mut rx, 1), vec!["{\"c\":0}".to_string()]);
+        thread::sleep(Duration::from_millis(100));
+        assert!(rx.try_recv().is_err(), "no duplicates");
+        drop(rx); // the watcher exits on its next send
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1488,7 +1650,7 @@ mod tests {
             true
         }));
         assert!(emitted.is_empty());
-        assert!(reader.current_path.is_none(), "live tracking still starts on the first inotify event");
+        assert!(reader.current_path.is_none(), "the tail loop picks up the first file that appears");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
