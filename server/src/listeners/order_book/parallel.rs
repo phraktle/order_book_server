@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
     },
     thread,
     time::Duration,
@@ -115,7 +115,7 @@ const MAX_PARTIAL_LINE_BYTES: usize = 16 * 1024 * 1024;
 /// on-disk backlog can be hundreds of MB; the old read-to-EOF materialized all
 /// of it in memory in one shot (plus a full copy when prepending the partial
 /// tail) at the worst possible moment. One chunk per call keeps resident
-/// memory bounded - the 1ms poll loop (and `on_create`'s drain loop) comes
+/// memory bounded - the 1ms poll loop (and `rotate_to`'s drain loop) comes
 /// straight back for the remainder.
 const READ_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -538,19 +538,27 @@ impl FileReader {
         lines
     }
 
-    /// Switch to a new file (on create event)
-    fn on_create(&mut self, path: &PathBuf) -> Vec<String> {
-        // Drain the old file until it goes quiet: a single read raced the
-        // node's final appends (anything written between the read and the
-        // switch was silently lost). Each pass observes the size at read time,
-        // so the loop ends only after a read that saw no new data.
-        let mut old_lines = self.on_modify();
+    /// Switch to a new file (on create event): drain the old file until it
+    /// goes quiet, then track the new one from its start. A single read raced
+    /// the node's final appends (anything written between the read and the
+    /// switch was silently lost); each pass observes the size at read time, so
+    /// the loop ends only after a read that saw no new data.
+    ///
+    /// The old file's tail is handed to `emit` one bounded chunk at a time
+    /// (see READ_CHUNK_BYTES), and `emit` blocks on the bounded line channel:
+    /// a reader that is GBs behind at the rotation (a statuses backlog during
+    /// a flood) stays bounded in memory. The old code collected the whole
+    /// tail into one Vec first. Returns false if `emit` reported a closed
+    /// channel.
+    fn rotate_to(&mut self, path: &PathBuf, emit: &mut dyn FnMut(Vec<String>) -> bool) -> bool {
         loop {
-            let more = self.on_modify();
-            if more.is_empty() {
+            let lines = self.on_modify();
+            if lines.is_empty() {
                 break;
             }
-            old_lines.extend(more);
+            if !emit(lines) {
+                return false;
+            }
         }
 
         // Start tracking new file from beginning
@@ -559,8 +567,7 @@ impl FileReader {
         self.file_position = 0;
         self.partial_line.clear();
         self.open_error_logged = false;
-
-        old_lines
+        true
     }
 
     /// Track an existing file (first event we see for it)
@@ -576,6 +583,77 @@ impl FileReader {
         self.partial_line.clear();
         self.open_error_logged = false;
     }
+}
+
+/// Capacity of the queue between the notify callback and a watcher thread.
+/// With modify events coalesced to one (see [`forward_watch_event`]) it only
+/// ever holds that one plus create events (one per hourly file) and errors.
+const WATCH_EVENT_QUEUE: usize = 256;
+
+/// The notify callback: hand a filesystem event to the watcher thread through
+/// a BOUNDED queue, with modify events coalesced to a single pending wake-up.
+///
+/// The node write()s every line separately, so inotify reports one modify
+/// event per line (measured: 35,700 events/s at 22 MB/s of statuses). They are
+/// only wake-up hints - the watcher reads everything appended since its last
+/// read, whatever the number of events - but the old unbounded channel kept
+/// every one of them, each with its own heap-allocated path. A watcher parked
+/// on the bounded line channel (a consumer that cannot keep up with a
+/// statuses flood) takes one event per 8 MB chunk it gets rid of, so the
+/// queue grew by one event per line written: +650 MB/min, 22 GB within half
+/// an hour (2026-12-07 and 2026-12-09), until the cgroup memory limit
+/// throttled the whole process to a standstill.
+///
+/// `modify_queued` is true while a forwarded modify event is still unread;
+/// further modify events are dropped meanwhile. The watcher clears it BEFORE
+/// it reads the file, so an append that lands after that read raises a fresh
+/// event: no wake-up is lost. Create events carry the new file's path and are
+/// always forwarded; anything else (access, remove, ...) is ignored by the
+/// watcher and not forwarded at all. A full queue drops the event: the
+/// watcher's 1 ms poll and its periodic newer-file check cover both kinds.
+fn forward_watch_event(
+    tx: &std::sync::mpsc::SyncSender<notify::Result<Event>>,
+    modify_queued: &AtomicBool,
+    res: notify::Result<Event>,
+) {
+    let is_modify = match &res {
+        Ok(event) if event.kind.is_create() => false,
+        Ok(event) if event.kind.is_modify() => {
+            if modify_queued.swap(true, AtomicOrdering::AcqRel) {
+                return; // a wake-up is already waiting
+            }
+            true
+        }
+        Ok(_) => return,
+        Err(_) => false,
+    };
+    if tx.try_send(res).is_err() && is_modify {
+        modify_queued.store(false, AtomicOrdering::Release);
+    }
+}
+
+/// Send a batch of lines read by `source`'s watcher into its bounded channel
+/// (parks while the consumer is behind: the file is the queue). Returns false
+/// when the channel is closed.
+fn send_lines(
+    source: EventSource,
+    tx: &tokio::sync::mpsc::Sender<FileEvent>,
+    last_event: &AtomicU64,
+    lines: Vec<String>,
+) -> bool {
+    for line in lines {
+        let event = match source {
+            EventSource::OrderStatuses => FileEvent::OrderStatus(line),
+            EventSource::OrderDiffs => FileEvent::OrderDiff(line),
+            EventSource::Fills => FileEvent::Fill(line),
+        };
+        if tx.blocking_send(event).is_err() {
+            return false;
+        }
+        // Update health timestamp
+        last_event.store(now_unix_ms(), AtomicOrdering::Relaxed);
+    }
+    true
 }
 
 /// Spawn a file watcher thread for a single event source
@@ -598,10 +676,13 @@ pub(super) fn spawn_file_watcher(
 
         let mut reader = FileReader::new(dir.clone());
 
-        // Create watcher with callback
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let mut watcher = match recommended_watcher(move |res: Result<Event, _>| {
-            drop(event_tx.send(res));
+        // Create watcher with callback. The queue is bounded and modify
+        // events are coalesced: see forward_watch_event.
+        let (event_tx, event_rx) = std::sync::mpsc::sync_channel(WATCH_EVENT_QUEUE);
+        let modify_queued = Arc::new(AtomicBool::new(false));
+        let callback_modify_queued = modify_queued.clone();
+        let mut watcher = match recommended_watcher(move |res: notify::Result<Event>| {
+            forward_watch_event(&event_tx, &callback_modify_queued, res);
         }) {
             Ok(w) => w,
             Err(err) => {
@@ -657,6 +738,11 @@ pub(super) fn spawn_file_watcher(
             // Wait for inotify events (with fallback timeout)
             match event_rx.recv_timeout(poll_interval) {
                 Ok(Ok(event)) => {
+                    if event.kind.is_modify() {
+                        // Re-arm the coalesced wake-up BEFORE reading: an
+                        // append after the read below raises a new event.
+                        modify_queued.store(false, AtomicOrdering::Release);
+                    }
                     if event.kind.is_create() || event.kind.is_modify() {
                         let path = &event.paths[0];
                         // Only an existing regular file may become the tracked
@@ -673,17 +759,9 @@ pub(super) fn spawn_file_watcher(
 
                         if event.kind.is_create() {
                             info!("{} new file: {:?}", source_name, path.file_name());
-                            let old_lines = reader.on_create(path);
-                            for line in old_lines {
-                                let evt = match source {
-                                    EventSource::OrderStatuses => FileEvent::OrderStatus(line),
-                                    EventSource::OrderDiffs => FileEvent::OrderDiff(line),
-                                    EventSource::Fills => FileEvent::Fill(line),
-                                };
-                                if tx.blocking_send(evt).is_err() {
-                                    error!("{} channel closed, exiting", source_name);
-                                    return;
-                                }
+                            if !reader.rotate_to(path, &mut |lines| send_lines(source, &tx, &last_event, lines)) {
+                                error!("{} channel closed, exiting", source_name);
+                                return;
                             }
                         } else if reader.current_path.is_none() {
                             // First time seeing this file
@@ -692,21 +770,9 @@ pub(super) fn spawn_file_watcher(
                         }
 
                         // EVENT-DRIVEN: Read data when inotify fires modify event
-                        let lines = reader.on_modify();
-                        for line in lines {
-                            let event = match source {
-                                EventSource::OrderStatuses => FileEvent::OrderStatus(line),
-                                EventSource::OrderDiffs => FileEvent::OrderDiff(line),
-                                EventSource::Fills => FileEvent::Fill(line),
-                            };
-
-                            if tx.blocking_send(event).is_err() {
-                                error!("{} channel closed, exiting", source_name);
-                                return;
-                            }
-
-                            // Update health timestamp
-                            last_event.store(now_unix_ms(), AtomicOrdering::Relaxed);
+                        if !send_lines(source, &tx, &last_event, reader.on_modify()) {
+                            error!("{} channel closed, exiting", source_name);
+                            return;
                         }
                     }
                 }
@@ -714,22 +780,11 @@ pub(super) fn spawn_file_watcher(
                     error!("{} watcher error: {}", source_name, err);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    // Fallback polling - safety net for missed events
-                    // This runs every 500ms instead of every 10ms
-                    let lines = reader.on_modify();
-                    for line in lines {
-                        let event = match source {
-                            EventSource::OrderStatuses => FileEvent::OrderStatus(line),
-                            EventSource::OrderDiffs => FileEvent::OrderDiff(line),
-                            EventSource::Fills => FileEvent::Fill(line),
-                        };
-
-                        if tx.blocking_send(event).is_err() {
-                            error!("{} channel closed, exiting", source_name);
-                            return;
-                        }
-
-                        last_event.store(now_unix_ms(), AtomicOrdering::Relaxed);
+                    // Fallback polling - safety net for missed (or coalesced)
+                    // events, and what keeps a backlog draining chunk by chunk.
+                    if !send_lines(source, &tx, &last_event, reader.on_modify()) {
+                        error!("{} channel closed, exiting", source_name);
+                        return;
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -767,17 +822,9 @@ pub(super) fn spawn_file_watcher(
                 if let Some(newer_file) = reader.check_for_newer_file() {
                     info!("{} detected newer file (day rotation?): {:?}", source_name, newer_file.file_name());
                     // Switch to the new file
-                    let old_lines = reader.on_create(&newer_file);
-                    for line in old_lines {
-                        let evt = match source {
-                            EventSource::OrderStatuses => FileEvent::OrderStatus(line),
-                            EventSource::OrderDiffs => FileEvent::OrderDiff(line),
-                            EventSource::Fills => FileEvent::Fill(line),
-                        };
-                        if tx.blocking_send(evt).is_err() {
-                            error!("{} channel closed, exiting", source_name);
-                            return;
-                        }
+                    if !reader.rotate_to(&newer_file, &mut |lines| send_lines(source, &tx, &last_event, lines)) {
+                        error!("{} channel closed, exiting", source_name);
+                        return;
                     }
                 }
             }
@@ -1176,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn test_on_create_reads_old_tail_then_switches() {
+    fn test_rotate_reads_old_tail_then_switches() {
         let dir = test_dir("rotate");
         let old = dir.join("0");
         let new = dir.join("1");
@@ -1186,11 +1233,100 @@ mod tests {
 
         append(&old, "{\"tail\":1}\n");
         append(&new, "{\"first\":2}\n");
-        let old_lines = reader.on_create(&new);
+        let mut old_lines = Vec::new();
+        assert!(reader.rotate_to(&new, &mut |lines| {
+            old_lines.extend(lines);
+            true
+        }));
         assert_eq!(old_lines, vec!["{\"tail\":1}".to_string()], "old file's tail is drained before switching");
         // After the switch the new file is read from position 0.
         assert_eq!(reader.on_modify(), vec!["{\"first\":2}".to_string()]);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_rotate_drains_a_backlog_in_bounded_chunks() {
+        // A reader far behind at the hourly rotation (statuses backlog during a
+        // flood) must hand the old file's tail over one bounded chunk at a
+        // time - the old on_create collected the whole tail in one Vec.
+        let dir = test_dir("rotate_backlog");
+        let old = dir.join("0");
+        let new = dir.join("1");
+        append(&old, "");
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&old);
+
+        let line = format!("{{\"pad\":\"{}\"}}\n", "x".repeat(1000));
+        let n_lines = 3 * READ_CHUNK_BYTES as usize / line.len();
+        append(&old, &line.repeat(n_lines));
+        append(&new, "{\"first\":2}\n");
+
+        let (mut batches, mut lines_seen, mut largest) = (0_usize, 0_usize, 0_usize);
+        assert!(reader.rotate_to(&new, &mut |lines| {
+            batches += 1;
+            lines_seen += lines.len();
+            largest = largest.max(lines.iter().map(|l| l.len() + 1).sum());
+            true
+        }));
+        assert_eq!(lines_seen, n_lines, "every line of the old file's tail is delivered");
+        assert!(batches >= 3, "the tail arrives in chunks, got {batches} batch(es)");
+        assert!(largest <= READ_CHUNK_BYTES as usize + line.len(), "a batch is at most one chunk (+ a carried partial)");
+        assert_eq!(reader.on_modify(), vec!["{\"first\":2}".to_string()]);
+
+        // A closed channel stops the drain at once and is reported.
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&new);
+        append(&new, "{\"more\":3}\n");
+        assert!(!reader.rotate_to(&old, &mut |_| false));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_modify_events_are_coalesced_and_the_queue_is_bounded() {
+        use notify::event::{AccessKind, CreateKind, DataChange, EventKind, ModifyKind};
+        let modify = || Ok(Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any))).add_path("/x/14".into()));
+        let create = || Ok(Event::new(EventKind::Create(CreateKind::File)).add_path("/x/15".into()));
+
+        let (tx, rx) = std::sync::mpsc::sync_channel(WATCH_EVENT_QUEUE);
+        let modify_queued = AtomicBool::new(false);
+
+        // The node write()s once per line: one modify event each. While the
+        // watcher is parked on the line channel none of them is taken; only
+        // ONE may wait (the old unbounded channel kept them all: 22 GB).
+        for _ in 0..100_000 {
+            forward_watch_event(&tx, &modify_queued, modify());
+        }
+        assert!(rx.try_recv().unwrap().unwrap().kind.is_modify());
+        assert!(rx.try_recv().is_err(), "100,000 modify events coalesce into one wake-up");
+
+        // Still marked as queued until the watcher re-arms it (before its read).
+        forward_watch_event(&tx, &modify_queued, modify());
+        assert!(rx.try_recv().is_err());
+        modify_queued.store(false, AtomicOrdering::Release);
+        forward_watch_event(&tx, &modify_queued, modify());
+        assert!(rx.try_recv().unwrap().unwrap().kind.is_modify(), "re-armed: the next append wakes the watcher again");
+        modify_queued.store(false, AtomicOrdering::Release);
+
+        // Create events (a new hourly file) are never coalesced away, also not
+        // behind a waiting modify; events the watcher ignores are not queued.
+        forward_watch_event(&tx, &modify_queued, modify());
+        forward_watch_event(&tx, &modify_queued, create());
+        forward_watch_event(&tx, &modify_queued, Ok(Event::new(EventKind::Access(AccessKind::Any))));
+        forward_watch_event(&tx, &modify_queued, create());
+        assert!(rx.try_recv().unwrap().unwrap().kind.is_modify());
+        assert!(rx.try_recv().unwrap().unwrap().kind.is_create());
+        assert!(rx.try_recv().unwrap().unwrap().kind.is_create());
+        assert!(rx.try_recv().is_err());
+        modify_queued.store(false, AtomicOrdering::Release);
+
+        // A full queue drops events instead of growing or blocking the notify
+        // thread, and a dropped modify does not leave the wake-up disarmed.
+        for _ in 0..WATCH_EVENT_QUEUE + 10 {
+            forward_watch_event(&tx, &modify_queued, create());
+        }
+        forward_watch_event(&tx, &modify_queued, modify());
+        assert!(!modify_queued.load(AtomicOrdering::Acquire), "a modify dropped on a full queue stays re-armed");
+        assert_eq!(rx.try_iter().count(), WATCH_EVENT_QUEUE);
     }
 
     #[test]
