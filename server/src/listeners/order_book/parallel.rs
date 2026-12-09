@@ -562,15 +562,46 @@ impl FileReader {
     /// on the bounded line channel: a reader that is GBs behind at the top of
     /// the hour stays bounded in memory. Returns false if `emit` reported a
     /// closed channel.
+    ///
+    /// A read that consumes nothing is also what an open/read error looks
+    /// like, so the end is confirmed against the file's size: with bytes
+    /// still unread the read is retried, and if it keeps failing the lost
+    /// tail is flagged as a desync (the book re-syncs) instead of being
+    /// dropped silently. The same goes for an unterminated last line.
     fn rotate_to(&mut self, path: &PathBuf, emit: &mut dyn FnMut(Vec<String>) -> bool) -> bool {
+        const MAX_FAILED_READS: u32 = 3;
+        let mut failed_reads = 0;
         loop {
             let (bytes, lines) = self.read_chunk();
             if !lines.is_empty() && !emit(lines) {
                 return false;
             }
-            if bytes == 0 {
+            if bytes > 0 {
+                failed_reads = 0;
+                continue;
+            }
+            let unread = self.unread_bytes();
+            if unread == 0 {
+                break; // the true end of the old file
+            }
+            failed_reads += 1;
+            if failed_reads >= MAX_FAILED_READS {
+                error!(
+                    "{unread} bytes of {:?} could not be read before switching to {}; flagging desync",
+                    self.current_path,
+                    path.display()
+                );
+                self.desynced = true;
                 break;
             }
+        }
+        if !self.partial_line.is_empty() {
+            error!(
+                "{:?} ends in an unterminated line ({} bytes); flagging desync",
+                self.current_path,
+                self.partial_line.len()
+            );
+            self.desynced = true;
         }
 
         // Start tracking new file from beginning
@@ -580,6 +611,15 @@ impl FileReader {
         self.partial_line.clear();
         self.open_error_logged = false;
         true
+    }
+
+    /// Bytes of the tracked file beyond the read position (0 when nothing is
+    /// tracked or the file is gone).
+    fn unread_bytes(&self) -> u64 {
+        self.current_path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |meta| meta.len().saturating_sub(self.file_position))
     }
 
     /// Track an existing file from its current end (its content so far is
@@ -1212,6 +1252,51 @@ mod tests {
         assert_eq!(got.len(), 2, "the long line and the one after it are both delivered");
         assert_eq!(got[1], "{\"after\":1}");
         assert_eq!(reader.on_modify(), vec!["{\"first\":2}".to_string()]);
+        assert!(!reader.take_desynced());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn test_rotate_flags_an_unreadable_tail_and_an_unterminated_line() {
+        let dir = test_dir("rotate_loss");
+        let (old, new) = (dir.join("0"), dir.join("1"));
+        append(&old, "");
+        append(&new, "{\"first\":2}\n");
+
+        // An unterminated last line in the old file is lost data.
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&old);
+        append(&old, "{\"ok\":1}\n{\"cut\":");
+        let mut got = Vec::new();
+        assert!(reader.rotate_to(&new, &mut |lines| {
+            got.extend(lines);
+            true
+        }));
+        assert_eq!(got, vec!["{\"ok\":1}".to_string()]);
+        assert!(reader.take_desynced(), "an unterminated last line is flagged");
+        assert_eq!(reader.on_modify(), vec!["{\"first\":2}".to_string()]);
+
+        // A tail that cannot be read (here: the tracked path became a
+        // directory, so the open/read fails while its size says "more") must
+        // not pass for the end of the file.
+        let odd = dir.join("2");
+        std::fs::create_dir_all(&odd).unwrap();
+        let mut reader = FileReader::new(dir.clone());
+        reader.current_path = Some(odd);
+        reader.file_position = 0;
+        let mut calls = 0;
+        assert!(reader.rotate_to(&new, &mut |_| {
+            calls += 1;
+            true
+        }));
+        assert_eq!(calls, 0);
+        assert!(reader.take_desynced(), "an unreadable tail is flagged, not dropped silently");
+        assert_eq!(reader.current_path.as_ref(), Some(&new), "and the reader still moves on");
+
+        // A clean rotation flags nothing.
+        let mut reader = FileReader::new(dir.clone());
+        reader.start_tracking(&old);
+        assert!(reader.rotate_to(&new, &mut |_| true));
         assert!(!reader.take_desynced());
         std::fs::remove_dir_all(&dir).ok();
     }

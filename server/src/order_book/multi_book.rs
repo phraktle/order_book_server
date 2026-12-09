@@ -34,6 +34,8 @@ pub(crate) struct OrderBooks<O> {
     order_books: BTreeMap<Coin, OrderBook<O>>,
     /// The last coin `compact_some` handled; the next call resumes after it.
     compact_cursor: Option<Coin>,
+    /// Level count of the largest book reported so far (see `compact_some`).
+    largest_book_logged: usize,
 }
 
 impl<O: InnerOrder> OrderBooks<O> {
@@ -54,6 +56,7 @@ impl<O: InnerOrder> OrderBooks<O> {
                 .map(|(coin, book)| (coin, OrderBook::from_snapshot(book, ignore_triggers)))
                 .collect(),
             compact_cursor: None,
+            largest_book_logged: 0,
         }
     }
 
@@ -147,7 +150,14 @@ impl<O: InnerOrder> OrderBooks<O> {
         let start = self.compact_cursor.take().map_or(Unbounded, Excluded);
         let (mut checked, mut compacted) = (0_usize, 0_usize);
         for (coin, book) in self.order_books.range_mut((start, Unbounded)) {
-            checked += book.level_count();
+            let levels = book.level_count();
+            // The largest book bounds a step: say so whenever that bound has
+            // at least doubled (a handful of lines over a process lifetime).
+            if levels >= 2 * self.largest_book_logged.max(64) {
+                self.largest_book_logged = levels;
+                log::warn!("largest book so far: {coin:?} with {levels} price levels (the bound of one compaction step)");
+            }
+            checked += levels;
             compacted += book.compact();
             if checked >= max_levels {
                 self.compact_cursor = Some(coin.clone());
